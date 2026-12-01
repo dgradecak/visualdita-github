@@ -26,7 +26,9 @@ permissions:
 
 env:
   RELEASE: ${{ inputs.release }}
-  GRAALVM_VERSION: '25.0.5'
+  # the newest Oracle GraalVM 25 offered for download (2026-12-01: 25.0.4, of 2026-07-16; 25.0.5 is in Oracle's
+  # container registry only)
+  GRAALVM_VERSION: '25.0.4'
   MAVEN_VERSION: 3.9.16
   NODE_VERSION: '24'
   FORGEJO_CLONE: ssh://git@git.pleosoft.com:2222/visualdita/visualdita-platform.git
