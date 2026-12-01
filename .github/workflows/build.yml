@@ -20,6 +20,10 @@ on:
         description: A release's version (0.8.0), the one its build stamps, to make its draft release; empty, the artifacts alone
         required: false
         default: ''
+      tag:
+        description: For a test, the release's tag (v0.8.0-test1), made as a pre-release; empty, v<version>
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -50,27 +54,34 @@ jobs:
           - platform: win32-x64
             runner: windows-latest
             executable: visualdita-client.exe
-            package: zip
             build-args: -J-Xmx6g,--parallelism=2
           - platform: linux-x64
             runner: ubuntu-latest
             executable: visualdita-client
-            package: tar.gz
             build-args: -J-Xmx6g,--parallelism=2
+          # out of heap at 6 GB on 2026-12-01 (linux-x64 built at the same size): 7 GB, over the swap the Linux rows add
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             executable: visualdita-client
-            package: tar.gz
-            build-args: -J-Xmx6g,--parallelism=2
+            build-args: -J-Xmx7g,--parallelism=2
           - platform: darwin-arm64
             runner: macos-latest
             executable: visualdita-client
-            package: tar.gz
             build-args: -J-Xmx5g,--parallelism=2
     defaults:
       run:
         shell: bash
     steps:
+      # swap beside the 8 GB, so a builder heap near the machine's memory slows rather than fails
+      - name: Swap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          have=$(free -g | awk '/^Swap:/ {print $2}')
+          if [ "${have:-0}" -lt 6 ]; then
+            sudo fallocate -l 8G /vd-swapfile && sudo chmod 600 /vd-swapfile && sudo mkswap /vd-swapfile > /dev/null && sudo swapon /vd-swapfile
+          fi
+          free -h
+
       - name: The code, from the Forgejo
         env:
           FORGEJO_SSH_KEY: ${{ secrets.FORGEJO_SSH_KEY }}
@@ -129,7 +140,8 @@ jobs:
         working-directory: visualdita-platform/server
         run: |
           mvn -v
-          native-image --version
+          # on Windows the tool is native-image.cmd, which bash does not find by its bare name
+          if command -v native-image > /dev/null; then native-image --version; else native-image.cmd --version; fi
           # always -am: the reactor's own modules built, never resolved; no tests; a release stamps its version
           mvn -B -ntp -Pnative -DskipTests ${RELEASE:+-Drevision=$RELEASE} -pl client/app -am package "-DbuildArgs=${{ matrix.build-args }}"
           ls -l client/app/target/${{ matrix.executable }}
@@ -171,41 +183,32 @@ jobs:
 
       - name: Pack
         run: |
-          name=visualdita-$VERSION-${{ matrix.platform }}
-          mkdir -p pack && cp "visualdita-platform/server/client/app/target/${{ matrix.executable }}" pack/
-          # a tar keeps the executable bit, which a zip of an artifact does not
-          if [ "${{ matrix.package }}" = zip ]; then (cd pack && 7z a -bd -tzip "../$name.zip" "${{ matrix.executable }}" > /dev/null)
-          else tar -czf "$name.tar.gz" -C pack "${{ matrix.executable }}"; fi
-          file=$name.${{ matrix.package }}
-          sum=$( (sha256sum "$file" 2> /dev/null || shasum -a 256 "$file") | cut -d' ' -f1)
-          size=$(wc -c < "$file" | tr -d ' ')
-          exe=$(wc -c < "pack/${{ matrix.executable }}" | tr -d ' ')
-          # the extension's download: the executable alone, gzipped
-          gz=$name.gz
-          gzip -9 -n -c "pack/${{ matrix.executable }}" > "$gz"
+          # the extension's download: the executable alone, gzipped; the only file kept
+          exe=visualdita-platform/server/client/app/target/${{ matrix.executable }}
+          gz=visualdita-$VERSION-${{ matrix.platform }}.gz
+          gzip -9 -n -c "$exe" > "$gz"
           gzsum=$( (sha256sum "$gz" 2> /dev/null || shasum -a 256 "$gz") | cut -d' ' -f1)
           gzsize=$(wc -c < "$gz" | tr -d ' ')
-          echo "FILE=$file" >> "$GITHUB_ENV"
+          exesize=$(wc -c < "$exe" | tr -d ' ')
+          printf '%s  %s\n' "$gzsum" "$gz" > "$gz.sha256"
           echo "GZ=$gz" >> "$GITHUB_ENV"
-          echo "SUMS=$name.sha256" >> "$GITHUB_ENV"
-          printf '%s  %s\n%s  %s\n' "$gzsum" "$gz" "$sum" "$file" > "$name.sha256"
           { echo; echo "| Platform | File | Bytes | Executable's bytes | SHA-256 |"; echo "|---|---|---|---|---|"
-            echo "| ${{ matrix.platform }} | \`$file\` | $size | $exe | \`$sum\` |"
-            echo "| ${{ matrix.platform }} | \`$gz\` | $gzsize | $exe | \`$gzsum\` |"; } >> "$GITHUB_STEP_SUMMARY"
+            echo "| ${{ matrix.platform }} | \`$gz\` | $gzsize | $exesize | \`$gzsum\` |"; } >> "$GITHUB_STEP_SUMMARY"
 
+      # kept a day: the draft release copies them to the public repository, where they do not count against this
+      # repository's artifact storage
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: visualdita-${{ env.SHORT }}-${{ matrix.platform }}
           path: |
-            ${{ env.FILE }}
             ${{ env.GZ }}
-            ${{ env.SUMS }}
+            ${{ env.GZ }}.sha256
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
-  # A release's files on the public repository's releases, as a draft: the four rows' gzipped executables, their packs
-  # and one SHA256SUMS. Published by hand there; only a published release is what the extension downloads from.
+  # A release's files on the public repository's releases, as a draft: the four rows' gzipped executables and one
+  # SHA256SUMS. Published by hand there; only a published release is what the extension downloads from.
   release:
     name: Draft release
     needs: native
@@ -224,6 +227,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           REPOSITORY: ${{ vars.RELEASE_REPOSITORY }}
+          TAG: ${{ inputs.tag }}
         run: |
           [ -n "$REPOSITORY" ] && [ -n "$GH_TOKEN" ] \
             || { echo "::error::RELEASE_REPOSITORY (variable) and RELEASE_TOKEN (secret) must be set"; exit 1; }
@@ -231,7 +235,9 @@ jobs:
           for platform in win32-x64 linux-x64 linux-arm64 darwin-arm64; do
             [ -f "visualdita-$RELEASE-$platform.gz" ] || { echo "::error::no gzipped executable for $platform: no release made"; exit 1; }
           done
-          cat visualdita-$RELEASE-*.sha256 | sort -k2 > SHA256SUMS
-          gh release create "v$RELEASE" --repo "$REPOSITORY" --draft --title "Visual DITA $RELEASE" --notes "Visual DITA $RELEASE." \
-            visualdita-$RELEASE-*.gz visualdita-$RELEASE-*.zip visualdita-$RELEASE-*.tar.gz SHA256SUMS
-          { echo; echo "Draft release \`v$RELEASE\` made on \`$REPOSITORY\`: published by hand there."; } >> "$GITHUB_STEP_SUMMARY"
+          cat visualdita-$RELEASE-*.gz.sha256 | sort -k2 > SHA256SUMS
+          # a test's own tag is a pre-release (never the latest); the files keep the version's names either way
+          if [ -n "$TAG" ]; then tag=$TAG; test=--prerelease; else tag=v$RELEASE; test=; fi
+          gh release create "$tag" --repo "$REPOSITORY" --draft $test --title "Visual DITA $RELEASE${TAG:+ ($TAG)}" --notes "Visual DITA $RELEASE." \
+            visualdita-$RELEASE-*.gz SHA256SUMS
+          { echo; echo "Draft release \`$tag\` made on \`$REPOSITORY\`${test:+ as a pre-release}: published by hand there."; } >> "$GITHUB_STEP_SUMMARY"
