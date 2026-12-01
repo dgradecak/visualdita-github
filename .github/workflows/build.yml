@@ -82,9 +82,12 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i '$keys/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$keys/known_hosts' -o StrictHostKeyChecking=yes"
           # the same bytes on every row (LF), long paths on Windows
           git -c core.autocrlf=false -c core.longpaths=true clone --no-checkout --quiet "$FORGEJO_CLONE" visualdita-platform
-          git -C visualdita-platform -c core.autocrlf=false -c core.longpaths=true checkout --quiet --detach "$REF"
           rm -rf "$keys"
-          commit=$(git -C visualdita-platform rev-parse HEAD)
+          # the ref as a commit: a branch is the clone's origin/<branch>; a tag or a commit as it is
+          commit=$(git -C visualdita-platform rev-parse --verify --quiet "origin/$REF^{commit}" \
+            || git -C visualdita-platform rev-parse --verify --quiet "$REF^{commit}") \
+            || { echo "::error::no branch, tag or commit $REF in visualdita-platform"; exit 1; }
+          git -C visualdita-platform -c core.autocrlf=false -c core.longpaths=true checkout --quiet --detach "$commit"
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
           echo "SHORT=${commit:0:9}" >> "$GITHUB_ENV"
           echo "Built from \`$commit\` (asked: \`$REF\`)" >> "$GITHUB_STEP_SUMMARY"
