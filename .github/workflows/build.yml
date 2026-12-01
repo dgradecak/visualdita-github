@@ -1,6 +1,8 @@
-# Visual DITA's server, one native executable per platform. The code is cloned from the private Forgejo at the ref
-# asked (read-only deploy key), the editor built, the server built native, the executable checked alone in an empty
-# folder, then packed and uploaded as the row's artifact with its SHA-256 in the run's summary. With a release version,
+# Visual DITA's server, one native executable per platform, on a public repository's free runners: nothing of the
+# product is in this repository, its logs and artifacts are readable by anyone. The code is cloned from the private
+# Forgejo at the ref asked (read-only deploy key) onto each run's own machine, the editor built, the server built
+# native, the executable checked alone in an empty folder, gzipped and uploaded as the row's artifact with its SHA-256
+# in the run's summary. With a release version,
 # a draft release is made on the public repository's releases, published there by hand.
 #
 # Set up once, in this repository's Settings, Secrets and variables, Actions:
@@ -43,31 +45,41 @@ jobs:
   native:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # the image builder's heap and threads sized to a private repository's standard runners (2026-12-01):
-          # Linux x64, Linux arm64 and Windows 2 cores and 8 GB; the Mac (arm64, M1) 3 cores and 7 GB, where macOS
-          # keeps about 2 GB for itself
+          # the image builder's heap and threads sized to a public repository's free runners (2026-12-01): Linux x64,
+          # Linux arm64 and Windows 4 cores and 16 GB; the Mac (arm64, M1) 3 cores and 7 GB, the heap above it on
+          # macOS's own swap with time to spare (at 5 GB the full build ran past 60 minutes); the Intel Mac 4 cores and
+          # 14 GB, on the last GraalVM 25 made for it (25.0.1), what an Apple-silicon Mac can run under Rosetta
           - platform: win32-x64
             runner: windows-latest
             executable: visualdita-client.exe
-            build-args: -J-Xmx6g,--parallelism=2
+            build-args: -J-Xmx12g,--parallelism=4
+            timeout: 60
           - platform: linux-x64
             runner: ubuntu-latest
             executable: visualdita-client
-            build-args: -J-Xmx6g,--parallelism=2
-          # out of heap at 6 GB on 2026-12-01 (linux-x64 built at the same size): 7 GB, over the swap the Linux rows add
+            build-args: -J-Xmx12g,--parallelism=4
+            timeout: 60
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             executable: visualdita-client
-            build-args: -J-Xmx7g,--parallelism=2
+            build-args: -J-Xmx12g,--parallelism=4
+            timeout: 60
           - platform: darwin-arm64
             runner: macos-latest
             executable: visualdita-client
-            build-args: -J-Xmx5g,--parallelism=2
+            build-args: -J-Xmx8g,--parallelism=2
+            timeout: 180
+          - platform: darwin-x64
+            runner: macos-15-intel
+            executable: visualdita-client
+            build-args: -J-Xmx10g,--parallelism=4
+            timeout: 90
+            graalvm: '25.0.1'
     defaults:
       run:
         shell: bash
@@ -109,9 +121,10 @@ jobs:
         uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1.6.10
         with:
           distribution: graalvm
-          java-version: ${{ env.GRAALVM_VERSION }}
+          java-version: ${{ matrix.graalvm || env.GRAALVM_VERSION }}
           cache: maven
-          native-image-job-reports: 'true'
+          # off: on a public repository anyone reads the job summary, and the report lists what the image holds
+          native-image-job-reports: 'false'
 
       - name: Maven
         run: |
@@ -143,6 +156,11 @@ jobs:
           # on Windows the tool is native-image.cmd, which bash does not find by its bare name
           if command -v native-image > /dev/null; then native-image --version; else native-image.cmd --version; fi
           # always -am: the reactor's own modules built, never resolved; no tests; a release stamps its version
+          # on the Mac, its memory and swap every five minutes in the log, so a slow build shows why
+          if [ "$RUNNER_OS" = macOS ]; then
+            (while sleep 300; do echo "== $(date -u +%H:%M) $(sysctl -n vm.swapusage)"; vm_stat | head -6; done) &
+            watch=$!; trap 'kill $watch 2> /dev/null' EXIT
+          fi
           mvn -B -ntp -Pnative -DskipTests ${RELEASE:+-Drevision=$RELEASE} -pl client/app -am package "-DbuildArgs=${{ matrix.build-args }}"
           ls -l client/app/target/${{ matrix.executable }}
           # the version the executable says of itself names the files
@@ -207,12 +225,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # A release's files on the public repository's releases, as a draft: the four rows' gzipped executables and one
-  # SHA256SUMS. Published by hand there; only a published release is what the extension downloads from.
+  # A release's files on the public repository's releases, as a draft: the gzipped executable of each row that built.
+  # Published by hand there; only a published release is what the extension downloads from.
   release:
     name: Draft release
     needs: native
-    if: inputs.release != ''
+    # after every row, also when one failed: the draft takes what was built
+    if: ${{ !cancelled() && inputs.release != '' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -231,13 +250,18 @@ jobs:
         run: |
           [ -n "$REPOSITORY" ] && [ -n "$GH_TOKEN" ] \
             || { echo "::error::RELEASE_REPOSITORY (variable) and RELEASE_TOKEN (secret) must be set"; exit 1; }
-          cd files
-          for platform in win32-x64 linux-x64 linux-arm64 darwin-arm64; do
-            [ -f "visualdita-$RELEASE-$platform.gz" ] || { echo "::error::no gzipped executable for $platform: no release made"; exit 1; }
+          mkdir -p files && cd files
+          # the platforms that built; one that did not is named, its file added to the draft by hand (the extension's
+          # pin takes each file's size and hash from the release itself)
+          missing=
+          for platform in win32-x64 linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            [ -f "visualdita-$RELEASE-$platform.gz" ] || missing="$missing $platform"
           done
-          cat visualdita-$RELEASE-*.gz.sha256 | sort -k2 > SHA256SUMS
+          ls visualdita-$RELEASE-*.gz > /dev/null 2>&1 || { echo "::error::no platform built: no release made"; exit 1; }
           # a test's own tag is a pre-release (never the latest); the files keep the version's names either way
           if [ -n "$TAG" ]; then tag=$TAG; test=--prerelease; else tag=v$RELEASE; test=; fi
           gh release create "$tag" --repo "$REPOSITORY" --draft $test --title "Visual DITA $RELEASE${TAG:+ ($TAG)}" --notes "Visual DITA $RELEASE." \
-            visualdita-$RELEASE-*.gz SHA256SUMS
-          { echo; echo "Draft release \`$tag\` made on \`$REPOSITORY\`${test:+ as a pre-release}: published by hand there."; } >> "$GITHUB_STEP_SUMMARY"
+            visualdita-$RELEASE-*.gz
+          { echo; echo "Draft release \`$tag\` made on \`$REPOSITORY\`${test:+ as a pre-release}: published by hand there."
+            [ -z "$missing" ] || echo "**Not built, to add to the draft by hand:**$missing"; } >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$missing" ] || echo "::warning::not built, to add to the draft by hand:$missing"
