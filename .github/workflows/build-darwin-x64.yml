@@ -1,0 +1,22 @@
+# Visual DITA's server for darwin-x64 alone (the steps in native.yml): a try on one platform, no release.
+name: Native darwin-x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag or commit of visualdita-platform to build
+        required: true
+        default: feature/web-editor
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    uses: ./.github/workflows/native.yml
+    with:
+      ref: ${{ inputs.ref }}
+      platforms: darwin-x64
+    secrets:
+      FORGEJO_SSH_KEY: ${{ secrets.FORGEJO_SSH_KEY }}

@@ -1,0 +1,229 @@
+# Visual DITA's server, one native executable per platform asked, on a public repository's free runners: nothing of
+# the product is in this repository, its logs and artifacts are readable by anyone. The code is cloned from the private
+# Forgejo at the ref asked (read-only deploy key) onto each run's own machine, the editor built, the server built
+# native, the executable checked alone in an empty folder, gzipped and uploaded as the row's artifact with its SHA-256
+# in the run's summary. Called by build.yml (all platforms, a release) and by build-<platform>.yml (one platform);
+# it has no Run button of its own.
+name: Native executables (the steps)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The branch, tag or commit of visualdita-platform to build
+        type: string
+        required: true
+      platforms:
+        description: all, or the platforms to build, by space (win32-x64 linux-x64 linux-arm64 darwin-arm64 darwin-x64)
+        type: string
+        required: true
+      release:
+        description: A release's version (0.8.0), the one its build stamps; empty, the version of the code
+        type: string
+        required: false
+        default: ''
+    secrets:
+      FORGEJO_SSH_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: ${{ inputs.release }}
+  # the newest Oracle GraalVM 25 offered for download (2026-12-01: 25.0.4, of 2026-07-16; 25.0.5 is in Oracle's
+  # container registry only)
+  GRAALVM_VERSION: '25.0.4'
+  MAVEN_VERSION: 3.9.16
+  NODE_VERSION: '24'
+  FORGEJO_CLONE: ssh://git@git.pleosoft.com:2222/visualdita/visualdita-platform.git
+  # the Forgejo's own host key, pinned: a clone from any other host is refused
+  FORGEJO_HOST_KEY: '[git.pleosoft.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM6EUsHkhk2RRV4pRaTwVjMUnVlScgqB9zj0KCkeGYzY'
+
+jobs:
+  # the platforms asked, one row each: only those machines start
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          # the image builder's heap and threads sized to a public repository's free runners (2026-12-01): Linux x64,
+          # Linux arm64 and Windows 4 cores and 16 GB; the Mac (arm64, M1) 3 cores and 7 GB, the heap above it on
+          # macOS's own swap with time to spare (at 5 GB the full build ran past 60 minutes; at 8 GB the heap filled
+          # and the builder's watchdog ended a 10-minute collection as a deadlock: off here); the Intel Mac 4 cores
+          # and 14 GB, on the last GraalVM 25 made for it (25.0.1), what an Apple-silicon Mac can run under Rosetta
+          rows='[
+            {"platform": "win32-x64", "runner": "windows-latest", "executable": "visualdita-client.exe", "build-args": "-J-Xmx12g,--parallelism=4", "timeout": 60},
+            {"platform": "linux-x64", "runner": "ubuntu-latest", "executable": "visualdita-client", "build-args": "-J-Xmx12g,--parallelism=4", "timeout": 60},
+            {"platform": "linux-arm64", "runner": "ubuntu-24.04-arm", "executable": "visualdita-client", "build-args": "-J-Xmx12g,--parallelism=4", "timeout": 60},
+            {"platform": "darwin-arm64", "runner": "macos-latest", "executable": "visualdita-client", "build-args": "-J-Xmx12g,--parallelism=2,-H:+UnlockExperimentalVMOptions,-H:DeadlockWatchdogInterval=0,-H:-UnlockExperimentalVMOptions", "timeout": 300},
+            {"platform": "darwin-x64", "runner": "macos-15-intel", "executable": "visualdita-client", "build-args": "-J-Xmx10g,--parallelism=4", "timeout": 90, "graalvm": "25.0.1"}
+          ]'
+          if [ "$PLATFORMS" = all ]; then
+            picked=$rows
+          else
+            known=$(echo "$rows" | jq -r '.[].platform')
+            for p in $PLATFORMS; do
+              echo "$known" | grep -qx -- "$p" || { echo "::error::no platform $p (known: $(echo $known))"; exit 1; }
+            done
+            picked=$(echo "$rows" | jq -c --arg asked "$PLATFORMS" '[.[] | select(.platform as $p | ($asked | split(" ") | index($p)))]')
+          fi
+          echo "matrix=$(echo "$picked" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
+          echo "Platforms: $(echo "$picked" | jq -r '[.[].platform] | join(", ")')" >> "$GITHUB_STEP_SUMMARY"
+
+  native:
+    name: ${{ matrix.platform }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # swap beside the 8 GB, so a builder heap near the machine's memory slows rather than fails
+      - name: Swap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          have=$(free -g | awk '/^Swap:/ {print $2}')
+          if [ "${have:-0}" -lt 6 ]; then
+            sudo fallocate -l 8G /vd-swapfile && sudo chmod 600 /vd-swapfile && sudo mkswap /vd-swapfile > /dev/null && sudo swapon /vd-swapfile
+          fi
+          free -h
+
+      - name: The code, from the Forgejo
+        env:
+          FORGEJO_SSH_KEY: ${{ secrets.FORGEJO_SSH_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          [ -n "$FORGEJO_SSH_KEY" ] || { echo "::error::the secret FORGEJO_SSH_KEY must be set"; exit 1; }
+          keys=$(cygpath -u "$RUNNER_TEMP" 2> /dev/null || printf '%s' "$RUNNER_TEMP")/forgejo
+          mkdir -p "$keys" && chmod 700 "$keys"
+          printf '%s\n' "$FORGEJO_SSH_KEY" | tr -d '\r' > "$keys/key" && chmod 600 "$keys/key"
+          printf '%s\n' "$FORGEJO_HOST_KEY" > "$keys/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$keys/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$keys/known_hosts' -o StrictHostKeyChecking=yes"
+          # the same bytes on every row (LF), long paths on Windows
+          git -c core.autocrlf=false -c core.longpaths=true clone --no-checkout --quiet "$FORGEJO_CLONE" visualdita-platform
+          rm -rf "$keys"
+          # the ref as a commit: a branch is the clone's origin/<branch>; a tag or a commit as it is
+          commit=$(git -C visualdita-platform rev-parse --verify --quiet "origin/$REF^{commit}" \
+            || git -C visualdita-platform rev-parse --verify --quiet "$REF^{commit}") \
+            || { echo "::error::no branch, tag or commit $REF in visualdita-platform"; exit 1; }
+          git -C visualdita-platform -c core.autocrlf=false -c core.longpaths=true checkout --quiet --detach "$commit"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "SHORT=${commit:0:9}" >> "$GITHUB_ENV"
+          echo "Built from \`$commit\` (asked: \`$REF\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: GraalVM
+        uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1.6.10
+        with:
+          distribution: graalvm
+          java-version: ${{ matrix.graalvm || env.GRAALVM_VERSION }}
+          cache: maven
+          # off: on a public repository anyone reads the job summary, and the report lists what the image holds
+          native-image-job-reports: 'false'
+
+      - name: Maven
+        run: |
+          base=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MAVEN_VERSION
+          file=apache-maven-$MAVEN_VERSION-bin.tar.gz
+          tmp=$(cygpath -u "$RUNNER_TEMP" 2> /dev/null || printf '%s' "$RUNNER_TEMP")
+          curl -fsS -o "$tmp/$file" "$base/$file"
+          want=$(curl -fsS "$base/$file.sha512" | cut -c1-128)
+          got=$( (sha512sum "$tmp/$file" 2> /dev/null || shasum -a 512 "$tmp/$file") | cut -c1-128)
+          [ "$want" = "$got" ] || { echo "::error::$file: its SHA-512 is not Maven Central's"; exit 1; }
+          tar -xzf "$tmp/$file" -C "$tmp"
+          echo "$RUNNER_TEMP/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: The editor
+        working-directory: visualdita-platform/editor
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: The native executable
+        working-directory: visualdita-platform/server
+        run: |
+          mvn -v
+          # on Windows the tool is native-image.cmd, which bash does not find by its bare name
+          if command -v native-image > /dev/null; then native-image --version; else native-image.cmd --version; fi
+          # always -am: the reactor's own modules built, never resolved; no tests; a release stamps its version
+          # on the Mac, its memory and swap every five minutes in the log, so a slow build shows why
+          if [ "$RUNNER_OS" = macOS ]; then
+            (while sleep 300; do echo "== $(date -u +%H:%M) $(sysctl -n vm.swapusage)"; vm_stat | head -6; done) &
+            watch=$!; trap 'kill $watch 2> /dev/null' EXIT
+          fi
+          mvn -B -ntp -Pnative -DskipTests ${RELEASE:+-Drevision=$RELEASE} -pl client/app -am package "-DbuildArgs=${{ matrix.build-args }}"
+          ls -l client/app/target/${{ matrix.executable }}
+          # the version the executable says of itself names the files
+          version=$(grep '^build.version=' client/app/target/classes/META-INF/build-info.properties | cut -d= -f2- | tr -d '\r')
+          [ -n "$version" ] || { echo "::error::no build.version in client/app's build-info"; exit 1; }
+          [ -z "$RELEASE" ] || [ "$RELEASE" = "$version" ] \
+            || { echo "::error::release $RELEASE asked, but this build is $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "Version \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The executable alone
+        run: |
+          set +e
+          visualdita-platform/server/scripts/native-smoke.sh visualdita-platform/server/client/app/target/${{ matrix.executable }} 2>&1 | tee smoke.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          checks=$(grep -c '^ok ' smoke.txt || true)
+          if [ "$code" = 0 ]; then verdict="PASS, $checks checks"; else verdict="**FAIL**, $checks checks passed: $(grep '^FAIL' smoke.txt | head -3 | cut -c1-160 | tr '\n' ' ')"; fi
+          left=$(grep '^--' smoke.txt | cut -c6- | paste -sd ';' -)
+          echo "${{ matrix.platform }}: the smoke $verdict${left:+ ($left)}" >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+      - name: The C library it asks for (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          exe=visualdita-platform/server/client/app/target/${{ matrix.executable }}
+          glibc=$(objdump -T "$exe" | grep -o 'GLIBC_[0-9.]*' | sort -t. -k1,1 -k2,2n -k3,3n -u | tail -1)
+          libs=$(objdump -p "$exe" | awk '/NEEDED/ {print $2}' | tr '\n' ' ')
+          echo "${{ matrix.platform }}: asks for $glibc at most; links $libs" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign (Windows, not set up)
+        if: runner.os == 'Windows'
+        run: echo "::warning::visualdita-client.exe unsigned"
+
+      - name: Sign and notarize (macOS, not set up)
+        if: runner.os == 'macOS'
+        run: echo "::warning::visualdita-client ad hoc signed by the linker only, not notarized"
+
+      - name: Pack
+        run: |
+          # the extension's download: the executable alone, gzipped; the only file kept
+          exe=visualdita-platform/server/client/app/target/${{ matrix.executable }}
+          gz=visualdita-$VERSION-${{ matrix.platform }}.gz
+          gzip -9 -n -c "$exe" > "$gz"
+          gzsum=$( (sha256sum "$gz" 2> /dev/null || shasum -a 256 "$gz") | cut -d' ' -f1)
+          gzsize=$(wc -c < "$gz" | tr -d ' ')
+          exesize=$(wc -c < "$exe" | tr -d ' ')
+          printf '%s  %s\n' "$gzsum" "$gz" > "$gz.sha256"
+          echo "GZ=$gz" >> "$GITHUB_ENV"
+          { echo; echo "| Platform | File | Bytes | Executable's bytes | SHA-256 |"; echo "|---|---|---|---|---|"
+            echo "| ${{ matrix.platform }} | \`$gz\` | $gzsize | $exesize | \`$gzsum\` |"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # kept a day: the draft release copies them to the public repository, where they do not count against this
+      # repository's artifact storage
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visualdita-${{ env.SHORT }}-${{ matrix.platform }}
+          path: |
+            ${{ env.GZ }}
+            ${{ env.GZ }}.sha256
+          if-no-files-found: error
+          retention-days: 1
