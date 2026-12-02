@@ -52,7 +52,8 @@ jobs:
         include:
           # the image builder's heap and threads sized to a public repository's free runners (2026-12-01): Linux x64,
           # Linux arm64 and Windows 4 cores and 16 GB; the Mac (arm64, M1) 3 cores and 7 GB, the heap above it on
-          # macOS's own swap with time to spare (at 5 GB the full build ran past 60 minutes); the Intel Mac 4 cores and
+          # macOS's own swap with time to spare (at 5 GB the full build ran past 60 minutes; at 8 GB the heap filled and
+          # the builder's watchdog ended a 10-minute collection as a deadlock: off here); the Intel Mac 4 cores and
           # 14 GB, on the last GraalVM 25 made for it (25.0.1), what an Apple-silicon Mac can run under Rosetta
           - platform: win32-x64
             runner: windows-latest
@@ -72,8 +73,8 @@ jobs:
           - platform: darwin-arm64
             runner: macos-latest
             executable: visualdita-client
-            build-args: -J-Xmx8g,--parallelism=2
-            timeout: 180
+            build-args: -J-Xmx12g,--parallelism=2,-H:+UnlockExperimentalVMOptions,-H:DeadlockWatchdogInterval=0,-H:-UnlockExperimentalVMOptions
+            timeout: 300
           - platform: darwin-x64
             runner: macos-15-intel
             executable: visualdita-client
